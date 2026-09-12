@@ -119,6 +119,11 @@ const DUMB_SEERR_SYNC_API_PATHS = new Set([
   '/api/seerr-sync/state',
   '/api/seerr-sync/test',
 ]);
+const DUMB_DISKOVARR_API_PATHS = new Set([
+  '/api/diskovarr/status',
+  '/api/diskovarr/sync',
+  '/api/diskovarr/test',
+]);
 
 // Helper to check if a service name matches a static path service (supports partial matches like 'sonarr_nzbdav')
 const isStaticPathService = (serviceName) => {
@@ -145,7 +150,8 @@ const isDumbApiPath = (pathname) => {
     isDumbAuthApiPath(pathname) ||
     DUMB_CONFIG_API_PATHS.has(pathname) ||
     DUMB_PROCESS_API_PATHS.has(pathname) ||
-    DUMB_SEERR_SYNC_API_PATHS.has(pathname);
+    DUMB_SEERR_SYNC_API_PATHS.has(pathname) ||
+    DUMB_DISKOVARR_API_PATHS.has(pathname);
 };
 
 const isRootNavigationServicePath = (pathname) => {

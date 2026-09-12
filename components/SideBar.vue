@@ -27,6 +27,7 @@ const paletteQuery = ref('')
 const pendingShortcutProcess = ref('')
 const sidebarPrefsHydrating = ref(true)
 const aiAssistantSupported = ref(false)
+const diskovarrSupported = ref(false)
 let sidebarPrefsSaveTimer = null
 
 const emit = defineEmits(['toggleSideBar'])
@@ -355,8 +356,10 @@ onMounted(() => {
     try {
       const caps = await processService.getCapabilities()
       aiAssistantSupported.value = caps?.ai_diagnostics === true
+      diskovarrSupported.value = caps?.diskovarr === true
     } catch (error) {
       aiAssistantSupported.value = false
+      diskovarrSupported.value = false
     }
   })()
   ;(async () => {
@@ -425,6 +428,17 @@ watch([
       >
         <span class="material-symbols-rounded !text-[18px]">psychology</span>
         <span class="text-lg font-bold">Stack AI Assist</span>
+      </NuxtLink>
+
+      <NuxtLink
+        v-if="diskovarrSupported"
+        :to="{ name: 'diskovarr' }"
+        class="px-2 py-1 hover:bg-slate-800 rounded-lg flex items-center gap-2"
+        title="Connect Diskovarr requests and recommendations to this stack."
+        @click="closeSidebar"
+      >
+        <span class="material-symbols-rounded !text-[18px]">hub</span>
+        <span class="text-lg font-bold">Diskovarr</span>
       </NuxtLink>
 
       <div>

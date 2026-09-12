@@ -3,6 +3,7 @@ import {configRepository} from "~/services/config.js";
 import {logsRepository} from "~/services/logs.js";
 import {authRepository} from "~/services/auth.js";
 import {seerrSyncRepository} from "~/services/seerrSync.js";
+import {diskovarrRepository} from "~/services/diskovarr.js";
 import {aiRepository} from "~/services/ai.js";
 
 export default function useService() {
@@ -10,6 +11,7 @@ export default function useService() {
   const configService = configRepository()
   const logsService = logsRepository()
   const seerrSyncService = seerrSyncRepository()
+  const diskovarrService = diskovarrRepository()
   const aiService = aiRepository()
 
   return {
@@ -17,6 +19,7 @@ export default function useService() {
     configService,
     logsService,
     seerrSyncService,
+    diskovarrService,
     aiService,
     authRepository
   }
