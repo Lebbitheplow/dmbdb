@@ -1,6 +1,7 @@
 <script setup>
 import { computed, reactive, ref, watch, onMounted } from 'vue'
 import { useOnboardingStore } from '~/stores/onboarding.js'
+import { setupInfiniDyskRuntimeSupported, isSetupInfiniDyskLegacyOption } from '~/helper/setupInfiniDysk.js'
 import useService from '~/services/useService.js'
 import { useProcessesStore } from '~/stores/processes.js'
 import DescriptionText from '~/components/DescriptionText.vue'
@@ -131,7 +132,12 @@ function onFieldChangeFor(instName, key, raw) {
 // ------------------------------------
 const descriptions = computed(() => store.currentServiceOptions.descriptions || {})
 function shouldRenderField(key) {
+  if (['infinidysk', 'nzbdav'].includes(serviceKey.value)
+    && ['runtime_generation', 'mount_backend', 'mount_path', 'v2_runtime_dir', 'v2_data_dir', 'v2_release_version'].includes(key)) return false
+  if (['infinidysk', 'nzbdav'].includes(serviceKey.value) && store.coreUsesNativeRuntime(serviceKey.value) && isSetupInfiniDyskLegacyOption(key)) return false
+  if (serviceKey.value === 'whisparr' && key === 'whisparr_profiles') return false
   if (serviceKey.value === 'plex' && key === 'plex_token') return false
+  if (serviceKey.value === 'plex' && key === 'plex_claim' && store._capabilities?.setup_arrangements === true) return false
   if (serviceKey.value === 'riven_frontend' && key === 'origin') return false
   if (serviceKey.value === 'seerr' && key === 'core_service') return false
   if ((serviceKey.value === 'decypharr' || serviceKey.value === 'altmount') && key === 'mount_type') return false
@@ -165,6 +171,26 @@ function fieldTitle(key, desc) {
   return clean
 }
 
+function choicesForField(key, currentValue) {
+  if (typeof currentValue !== 'string') return null
+  const raw = store.currentServiceOptions.choices?.[key]
+  if (!Array.isArray(raw)) return null
+  const seen = new Set()
+  const choices = []
+  for (const option of raw) {
+    if (!option || typeof option.value !== 'string'
+      || typeof option.label !== 'string' || !option.label.trim()
+      || seen.has(option.value)) continue
+    seen.add(option.value)
+    choices.push({ value: option.value, label: option.label })
+  }
+  if (!choices.length) return null
+  if (!choices.some(option => option.value === currentValue)) {
+    choices.unshift({ value: currentValue, label: `Saved selection: ${currentValue || '(blank)'}`, retained: true })
+  }
+  return choices
+}
+
 // ------------------------------------
 // Service-specific flags
 // ------------------------------------
@@ -177,7 +203,6 @@ const isPlex = computed(() => serviceKey.value === 'plex')
 const plexToken = ref('')
 
 const isCliDebrid = computed(() => serviceKey.value === 'cli_debrid')
-const usePreRelease = ref()
 
 const isRivenFrontend = computed(() => serviceKey.value === 'riven_frontend')
 const rivenFrontendOrigin = ref('')
@@ -197,6 +222,15 @@ const aioStreamsAdminCredentialsValidation = computed(() => (
 const isDecypharr = computed(() => serviceKey.value === 'decypharr')
 const decypharrMountSource = ref()
 const decypharrMountType = ref()
+
+const isWhisparr = computed(() => serviceKey.value === 'whisparr')
+const hasWhisparrVersionField = computed(() => isWhisparr.value && 'whisparr_version' in sharedDefaults.value)
+const hasWhisparrProfiles = computed(() => hasWhisparrVersionField.value && 'whisparr_profiles' in sharedDefaults.value)
+const whisparrVersionOptions = [
+  { value: '', label: 'Detect existing version' },
+  { value: 'v2', label: 'Whisparr v2' },
+  { value: 'v3', label: 'Whisparr v3 (Eros)' },
+]
 
 const isAltMount = computed(() => serviceKey.value === 'altmount')
 const altmountMountType = ref()
@@ -229,7 +263,7 @@ const autoUpdateModeOptions = [
   { label: 'Show on dashboard', value: 'check_only' }
 ]
 const isLogLevelKey = (key) => ['log_level', 'loglevel', 'log_verbosity', 'verbosity'].includes(key)
-const isSecretField = (key) => /token|secret|password|key/i.test(String(key || ''))
+const isSecretField = (key) => /token|secret|password|key|claim/i.test(String(key || ''))
 const revealedSecretFields = reactive({})
 const secretFieldId = (key, instName = '') => `${instName || 'default'}:${String(key || '')}`
 const isSecretFieldRevealed = (key, instName = '') => Boolean(revealedSecretFields[secretFieldId(key, instName)])
@@ -255,7 +289,7 @@ const logLevelChoicesFor = (value) => {
 }
 const displayServiceName = computed(() => {
   const base = (serviceKey.value || parentName.value || 'service').split('::', 1)[0]
-  return base
+  return base === 'cli_debrid' ? 'Clyde (formerly CLI Debrid)' : base
 })
 const displayInstanceName = computed(() => {
   const key = serviceKey.value || parentName.value || ''
@@ -331,18 +365,6 @@ async function savePlexToken() {
   }
 }
 
-watch(usePreRelease, (yes) => {
-  if (!isCliDebrid.value) return
-  if (yes) {
-    d('cli_debrid prerelease on', { instKey: instKey.value })
-    store.setUserServiceOptions(instKey.value, { release_version_enabled: true, release_version: 'prerelease' })
-  } else {
-    const def = rawMetadata.value.defaults.release_version || ''
-    d('cli_debrid prerelease off', { instKey: instKey.value, def })
-    store.setUserServiceOptions(instKey.value, { release_version_enabled: false, release_version: def })
-  }
-})
-
 watch(rivenFrontendOrigin, (val) => {
   if (!isRivenFrontend.value || !val) return
   d('riven_frontend origin change', { instKey: instKey.value, origin: val })
@@ -354,10 +376,7 @@ watch(instKey, () => {
     useSponsored.value = metadata.value.repo_name === 'zurg'
     useNightly.value = metadata.value.release_version === 'nightly'
   }
-  if (isCliDebrid.value) {
-    usePreRelease.value = metadata.value.release_version === 'prerelease'
-  }
-  d('instKey switched', { instKey: instKey.value, zurg: { useSponsored: useSponsored.value, useNightly: useNightly.value }, cli_debrid: { usePreRelease: usePreRelease.value } })
+  d('instKey switched', { instKey: instKey.value, zurg: { useSponsored: useSponsored.value, useNightly: useNightly.value } })
 }, { immediate: true })
 
 watch(instKey, () => {
@@ -481,6 +500,19 @@ const mountTypeOptions = [
           <code class="text-amber-200">TUNNEL_TOKEN</code>, or a matching Docker secret.
         </div>
 
+        <div v-if="hasWhisparrVersionField" class="mb-4 rounded-md border border-amber-500/40 bg-amber-900/20 p-3 text-sm text-amber-100">
+          <strong>Whisparr version:</strong> Detect existing version preserves an installed version and uses v2 for a fresh install.
+          <template v-if="hasWhisparrProfiles">
+            DUMB keeps separate saved libraries for v2 and Eros and selects their data directories automatically.
+            Switching back reuses the saved library. PostgreSQL requires a separate instance and database for each version.
+            Libraries are not converted automatically.
+          </template>
+          <template v-else>
+            Changing between v2 and v3 requires a separate configuration/data directory. DUMB blocks a mismatched database
+            and does not convert it automatically.
+          </template>
+        </div>
+
         <div v-if="isMediaStorm" class="mb-4 rounded-md border border-blue-500/40 bg-blue-900/20 p-3 text-sm text-blue-100">
           <strong>mediastorm version:</strong> leave release pinning disabled to follow the latest official OCI image.
           Enable it to select a release such as <code class="text-blue-200">1.5.0</code>, a dated GitHub release,
@@ -529,6 +561,7 @@ const mountTypeOptions = [
             <div v-if="useSponsored && !store._Config.github_token" class="space-y-2">
               <input
                 type="password"
+                autocomplete="off"
                 v-model="tokenInput"
                 placeholder="Paste GitHub token"
                 title="GitHub personal access token for the sponsored Zurg repo."
@@ -553,6 +586,7 @@ const mountTypeOptions = [
         <!-- Plex-specific controls -->
         <template v-if="isPlex">
             <div class="mb-4 space-y-4">
+                <p v-if="store._capabilities?.setup_arrangements === true" class="text-sm text-cyan-100">Plex account authorization is a retained setup task after the server is ready. Request a fresh claim token there when needed. An already claimed server keeps its account.</p>
                 <dt class="text-gray-300 font-medium">Plex Token</dt>
                 <dd class="text-gray-400">
                     Enter your Plex token to enable metadata fetching from Plex for Core Services.
@@ -561,7 +595,7 @@ const mountTypeOptions = [
                         target="_blank" class="text-blue-400 underline">How to find your Plex token</a>
                 </dd>
                 <dd class="flex space-x-2">
-                    <input type="text" v-model="plexToken" placeholder="Enter Plex token" title="Plex API token used for metadata lookups."
+                    <input type="password" autocomplete="off" v-model="plexToken" placeholder="Enter Plex token" title="Plex API token used for metadata lookups."
                         class="w-full px-3 py-2 bg-gray-800 border border-gray-600 text-white rounded" />
                     <button @click="savePlexToken" class="px-4 py-1 bg-green-600 rounded hover:bg-green-500">
                         Save Token
@@ -570,15 +604,17 @@ const mountTypeOptions = [
             </div>
         </template>
 
-        <!-- CLI Debrid-specific controls -->
-        <template v-if="isCliDebrid">
-        <div class="mb-4">
-            <label class="flex items-center space-x-2">
-            <input type="checkbox" v-model="usePreRelease" class="h-5 w-5" title="Use prerelease builds for CLI Debrid." />
-            <span>Use PreRelease Version?</span>
-            </label>
+        <!-- InfiniDysk-specific controls -->
+        <div v-if="['infinidysk', 'nzbdav'].includes(serviceKey)" class="mb-4 rounded border border-sky-500/40 bg-sky-950/20 p-3 text-sm text-sky-100">
+          <p v-if="store.coreUsesNativeRuntime(serviceKey)">This native installation keeps its admitted runtime, source and delivery owner. Setup does not reapply legacy source or mount options. Provider, account and Arr configuration remain manual in the native interface until a verified adapter is available.</p>
+          <p v-else-if="setupInfiniDyskRuntimeSupported(store._capabilities)">InfiniDysk 1 remains the default. Review server-advertised runtime and mount choices in <strong>Connections and choices</strong>. InfiniDysk 2 installation or migration still uses its separate guarded wizard before setup can continue. Existing native topology and paths are preserved.</p>
+          <p v-else>InfiniDysk 1 remains the default here. Fresh InfiniDysk 2 installation and existing-data upgrades use <strong>Service tools → InfiniDysk 2 migration</strong>, where the backend verifies eligibility and you review mount, backup and recovery requirements. Changing generation in raw configuration does not migrate data.</p>
         </div>
-        </template>
+
+        <div v-if="isCliDebrid" class="mb-4 rounded border border-sky-500/40 bg-sky-950/20 p-3 text-sm text-sky-100">
+          <p>Clyde is the new name for CLI Debrid. Keep your current source selection, or use the release, branch and exact commit controls below when DUMB provides them.</p>
+          <p v-if="'mount_backend' in metadata" class="mt-2">Mount choices select the support DUMB manages. They do not change the mount configuration inside Clyde.</p>
+        </div>
 
         <!-- Riven Frontend-specific controls -->
         <template v-if="isRivenFrontend">
@@ -692,6 +728,20 @@ const mountTypeOptions = [
                         </option>
                       </select>
                     </template>
+                    <template v-else-if="isWhisparr && key === 'whisparr_version'">
+                      <select :value="val || ''" :aria-label="'Whisparr version for ' + inst.instance_name" @change="onFieldChangeFor(inst.instance_name, key, $event.target.value)" class="w-full px-3 py-2 bg-gray-800 border border-gray-600 text-white rounded">
+                        <option v-for="option in whisparrVersionOptions" :key="option.value" :value="option.value">
+                          {{ option.label }}
+                        </option>
+                      </select>
+                    </template>
+
+                    <template v-else-if="choicesForField(key, val)">
+                      <select :value="val" :aria-label="fieldTitle(key, sharedDescriptions[key]) + ' for ' + inst.instance_name" @change="onFieldChangeFor(inst.instance_name, key, $event.target.value)" class="w-full px-3 py-2 bg-gray-800 border border-gray-600 text-white rounded">
+                        <option v-for="option in choicesForField(key, val)" :key="option.value" :value="option.value" :disabled="option.retained === true">{{ option.label }}</option>
+                      </select>
+                    </template>
+
                     <template v-else-if="isLogLevelKey(key)">
                       <select :value="val || ''" @change="onFieldChangeFor(inst.instance_name, key, $event.target.value)" class="w-full px-3 py-2 bg-gray-800 border border-gray-600 text-white rounded">
                         <option v-for="level in logLevelChoicesFor(val)" :key="level" :value="level">
@@ -762,6 +812,20 @@ const mountTypeOptions = [
                     </option>
                   </select>
                 </template>
+                <template v-else-if="isWhisparr && key === 'whisparr_version'">
+                  <select :value="key in edits ? edits[key] : (metadata[key] || '')" aria-label="Whisparr version" @change="onFieldChange(key, $event.target.value)" class="w-full px-3 py-2 bg-gray-800 border border-gray-600 text-white rounded">
+                    <option v-for="option in whisparrVersionOptions" :key="option.value" :value="option.value">
+                      {{ option.label }}
+                    </option>
+                  </select>
+                </template>
+
+                <template v-else-if="choicesForField(key, key in edits ? edits[key] : metadata[key])">
+                  <select :value="key in edits ? edits[key] : metadata[key]" :aria-label="fieldTitle(key, descriptions[key])" @change="onFieldChange(key, $event.target.value)" class="w-full px-3 py-2 bg-gray-800 border border-gray-600 text-white rounded">
+                    <option v-for="option in choicesForField(key, key in edits ? edits[key] : metadata[key])" :key="option.value" :value="option.value" :disabled="option.retained === true">{{ option.label }}</option>
+                  </select>
+                </template>
+
                 <template v-else-if="isLogLevelKey(key)">
                   <select :value="key in edits ? edits[key] : (metadata[key] || '')" @change="onFieldChange(key, $event.target.value)" class="w-full px-3 py-2 bg-gray-800 border border-gray-600 text-white rounded">
                     <option v-for="level in logLevelChoicesFor(key in edits ? edits[key] : metadata[key])" :key="level" :value="level">

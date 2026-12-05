@@ -18,6 +18,7 @@ export const processRepository = () => ({
     }
     const response = await axios.get(`/api/process/service-status`, {
       params,
+      ...(Number.isFinite(options.timeout) && options.timeout > 0 ? { timeout: options.timeout } : {}),
     })
     const data = response?.data || {}
     return {
@@ -76,6 +77,34 @@ export const processRepository = () => ({
     const { data } = await axios.post('/api/process/start-core-service', payload)
     return data
   },
+  async planSetup(payload) {
+    const { data } = await axios.post('/api/process/setup/plan', payload)
+    return data
+  },
+  async startSetupRun(payload) {
+    const { data } = await axios.post('/api/process/setup/runs', payload)
+    return data
+  },
+  async getSetupRun(runId, { timeout = 15000 } = {}) {
+    const { data } = await axios.get('/api/process/setup/runs/' + encodeURIComponent(runId), { timeout })
+    return data
+  },
+  async getLatestSetupRun({ timeout = 15000 } = {}) {
+    const { data } = await axios.get('/api/process/setup/runs/latest', { timeout })
+    return data
+  },
+  async retrySetupRun(runId) {
+    const { data } = await axios.post('/api/process/setup/runs/' + encodeURIComponent(runId) + '/retry')
+    return data
+  },
+  async recheckSetupRun(runId) {
+    const { data } = await axios.post('/api/process/setup/runs/' + encodeURIComponent(runId) + '/recheck')
+    return data
+  },
+  async applySetupAction(runId, actionId, payload) {
+    const { data } = await axios.post('/api/process/setup/runs/' + encodeURIComponent(runId) + '/actions/' + encodeURIComponent(actionId), payload)
+    return data
+  },
   async getCoreServices() {
     const { data } = await axios.get('/api/process/core-services')
     return data
@@ -102,8 +131,8 @@ export const processRepository = () => ({
     )
     return data
   },
-  async getCapabilities() {
-    const { data } = await axios.get('/api/process/capabilities')
+  async getCapabilities({ timeout = 15000 } = {}) {
+    const { data } = await axios.get('/api/process/capabilities', { timeout })
     return data
   },
   async getStartupStatus() {
@@ -312,8 +341,8 @@ export const processRepository = () => ({
     })
     return data
   },
-  async getSymlinkManifestFiles(manifestPath) {
-    const params = {}
+  async getSymlinkManifestFiles(manifestPath, context = {}) {
+    const params = { ...context }
     if (manifestPath) params.manifest_path = manifestPath
     const { data } = await axios.get('/api/process/symlink-manifest-files', { params })
     return data
