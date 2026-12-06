@@ -13,11 +13,28 @@ import {
 } from '../utils/embeddedServiceRoutes.js';
 import { stripUiProxyCookies } from '../utils/proxyCookies.js';
 import { resolveTraefikTarget } from '../utils/traefikTarget.js';
-import { contextualizeEmbeddedRequest, embeddedRequestContext } from '../utils/embeddedRequestContext.js';
+import { contextualizeEmbeddedRequest, embeddedRequestContext, normalizeEmbeddedService } from '../utils/embeddedRequestContext.js';
 import { injectEmbeddedBrowserAdapter } from '../utils/embeddedBrowserAdapter.js';
+import { injectEmbeddedServiceWorkerAdapter } from '../utils/embeddedServiceWorkerAdapter.js';
+import {
+  nativeInfiniDyskUi,
+  legacyInfiniDyskUi,
+  prepareInfiniDyskV2Request,
+  infiniDyskV2ResponseCookies,
+  isInfiniDyskV2ExternalLoginRedirect,
+  injectInfiniDyskV2Document,
+  infiniDyskV2DocumentPolicy,
+} from '../utils/infinidyskV2Embedded.js';
+import {
+  RETIRED_ROOT_SERVICE_WORKER,
+  isServiceWorkerScriptRequest,
+  serviceWorkerRequestContext,
+  embeddedServiceWorkerResponseHeaders,
+} from '../utils/embeddedServiceWorkers.js';
 
 let apiProxy;
 let uiServiceProxy;
+const infiniDyskUiRouting = new Map();
 // NOTE: WebSocket proxies (wsProxy, uiServiceWsProxy) have been moved to server/plugins/websocket.ts
 
 const UI_SERVICE_COOKIE = 'dumb_ui_service';
@@ -138,7 +155,8 @@ const isStaticPathService = (serviceName) => {
 };
 
 const isDumbAuthApiPath = (pathname) => {
-  return DUMB_AUTH_API_PATHS.has(pathname) || pathname.startsWith('/api/auth/users/');
+  return DUMB_AUTH_API_PATHS.has(pathname) || pathname.startsWith('/api/auth/users/') ||
+    pathname === '/api/auth/oidc' || pathname.startsWith('/api/auth/oidc/');
 };
 
 const isDumbApiPath = (pathname) => {
@@ -149,7 +167,10 @@ const isDumbApiPath = (pathname) => {
     pathname === '/api/metrics/database-health' ||
     isDumbAuthApiPath(pathname) ||
     DUMB_CONFIG_API_PATHS.has(pathname) ||
+    pathname.startsWith('/api/config/embedded-ui-routing/') ||
     DUMB_PROCESS_API_PATHS.has(pathname) ||
+    ['/api/process/installation-backups', '/api/process/backup-storage', '/api/process/setup', '/api/process/infinidysk-v2']
+      .some(prefix => pathname === prefix || pathname.startsWith(prefix + '/')) ||
     DUMB_SEERR_SYNC_API_PATHS.has(pathname) ||
     DUMB_DISKOVARR_API_PATHS.has(pathname);
 };
@@ -344,6 +365,66 @@ const loadServiceTypeMap = async (apiUrl, event) => {
   }
 };
 
+const loadLegacyInfiniDyskUiRouting = async (apiUrl, service) => {
+  // The old inventory routes require dashboard auth and can regenerate routing.
+  // Read only the public API description; never copy dashboard tokens into an
+  // iframe cookie or treat a missing native endpoint as proof of a v1 runtime.
+  try {
+    const response = await fetch(`${apiUrl}/openapi.json`, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok || !String(response.headers.get('content-type') || '').includes('application/json')) return null;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let bytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 2 * 1024 * 1024) { await reader.cancel(); return null; }
+        chunks.push(value);
+      }
+    } finally { reader.releaseLock(); }
+    return legacyInfiniDyskUi(JSON.parse(Buffer.concat(chunks).toString('utf8')), service);
+  } catch { return null; }
+};
+
+const loadInfiniDyskUiRouting = async (apiUrl, service) => {
+  const normalized = normalizeEmbeddedService(service);
+  if (!normalized) return { inventory: null };
+  const cached = infiniDyskUiRouting.get(normalized);
+  if (cached && Date.now() - cached.checkedAt < 5000) return { inventory: cached.inventory };
+  // Dashboard authentication lives in browser storage and is not available to
+  // an iframe navigation. Ask the backend for its public, minimal runtime proof
+  // rather than copying dashboard credentials into cookies or exposing its
+  // private inventory. This endpoint never regenerates routing configuration.
+  try {
+    const response = await fetch(`${apiUrl}/config/embedded-ui-routing/${encodeURIComponent(normalized)}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (response.status === 404) {
+      infiniDyskUiRouting.delete(normalized);
+      const inventory = await loadLegacyInfiniDyskUiRouting(apiUrl, normalized);
+      if (inventory) {
+        if (infiniDyskUiRouting.size >= 32) infiniDyskUiRouting.delete(infiniDyskUiRouting.keys().next().value);
+        infiniDyskUiRouting.set(normalized, { inventory, checkedAt: Date.now() });
+        return { inventory };
+      }
+      return { inventory: null, missingRoutingEndpoint: true };
+    }
+    if (!response.ok || !String(response.headers.get('content-type') || '').includes('application/json')) throw new Error('Unavailable UI inventory');
+    const row = await response.json();
+    if (normalizeEmbeddedService(row?.name) !== normalized || !['infinidysk', 'nzbdav'].includes(row?.config_key) || typeof row.runtime_generation !== 'string') throw new Error('Invalid UI routing identity');
+    const inventory = { services: [row] };
+    if (infiniDyskUiRouting.size >= 32) infiniDyskUiRouting.delete(infiniDyskUiRouting.keys().next().value);
+    infiniDyskUiRouting.set(normalized, { inventory, checkedAt: Date.now() });
+    return { inventory };
+  } catch {
+    // An expired runtime proof cannot authorize a native adapter after failure.
+    infiniDyskUiRouting.delete(normalized);
+    return { inventory: null };
+  }
+};
+
 const getUiPrefix = (reqUrl) => {
   if (!reqUrl) return null;
   const match = reqUrl.match(/^\/(?:service\/ui|ui)\/([^/]+)(?:\/|$)/);
@@ -505,13 +586,34 @@ const getPageServiceFromReferer = (req) => {
 };
 
 export default defineEventHandler(async (event) => {
-  const apiUrl = process.env.DMB_API_URL || process.env.DUMB_API_URL || 'http://localhost:8000';
-
-  // Load service type mapping on first request
-  if (!serviceTypeMapLoaded) {
-    await loadServiceTypeMap(apiUrl, event);
+  const workerRequest = isServiceWorkerScriptRequest(event.node.req);
+  const workerContext = workerRequest ? serviceWorkerRequestContext(event.node.req) : null;
+  if (workerRequest) {
+    const method = String(event.node.req.method || 'GET').toUpperCase();
+    if (!['GET', 'HEAD'].includes(method) || !workerContext) {
+      // Worker updates can run with no document and cannot follow redirects.
+      // A shared cookie, Referer, or routing marker never owns their script.
+      let rootPath;
+      try { rootPath = new URL(event.node.req.url, 'http://local').pathname; } catch {}
+      // The Service-Worker header also appears on imported scripts. Running
+      // retirement code there would unregister the importing worker itself.
+      const workerDestination = event.node.req.headers['sec-fetch-dest'];
+      const topLevelWorker = workerDestination === 'serviceworker' || !workerDestination;
+      const retireRootWorker = rootPath === '/sw.js' && topLevelWorker && ['GET', 'HEAD'].includes(method);
+      event.node.res.statusCode = !['GET', 'HEAD'].includes(method) ? 405 : retireRootWorker ? 200 : 410;
+      event.node.res.setHeader('Content-Type', retireRootWorker ? 'application/javascript; charset=utf-8' : 'text/plain; charset=utf-8');
+      event.node.res.setHeader('Cache-Control', 'no-store');
+      event.node.res.setHeader('X-Content-Type-Options', 'nosniff');
+      event.node.res.setHeader('Vary', 'Service-Worker, Sec-Fetch-Dest');
+      if (event.node.res.statusCode === 405) event.node.res.setHeader('Allow', 'GET, HEAD');
+      event.node.res.end(method === 'HEAD' ? undefined : retireRootWorker ? RETIRED_ROOT_SERVICE_WORKER : 'A service worker script requires an explicit embedded service path.');
+      return;
+    }
+    event.node.res.dumbEmbeddedContext = workerContext.service;
+    event.node.res.dumbServiceWorkerContext = workerContext;
   }
 
+  const apiUrl = process.env.DMB_API_URL || process.env.DUMB_API_URL || 'http://localhost:8000';
   const traefikUrl = resolveTraefikTarget({ apiUrl });
 
   if (!apiProxy) {
@@ -519,6 +621,12 @@ export default defineEventHandler(async (event) => {
       target: apiUrl,
       changeOrigin: true,
       pathRewrite: { '^/api': '' },
+      on: { proxyReq(proxyReq, req) {
+        const filtered = { headers: { cookie: req.headers.cookie || '' } };
+        prepareInfiniDyskV2Request(filtered);
+        proxyReq.removeHeader('cookie');
+        if (filtered.headers.cookie) proxyReq.setHeader('cookie', filtered.headers.cookie);
+      } },
     });
   }
 
@@ -543,7 +651,63 @@ export default defineEventHandler(async (event) => {
           }
         },
         proxyRes: (proxyRes, req, res) => {
-          const headers = proxyRes?.headers || {};
+          let headers;
+          try {
+            headers = embeddedServiceWorkerResponseHeaders(proxyRes?.headers || {}, req, res.dumbServiceWorkerContext || res.dumbEmbeddedResponseContext);
+          } catch {
+            proxyRes.destroy();
+            res.statusCode = 502;
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.end('Invalid embedded service worker scope.');
+            return;
+          }
+          // Both response interceptors and the streaming path must copy the
+          // bounded scope and purpose-aware cache metadata.
+          proxyRes.headers = headers;
+          const nativeService = res.dumbInfiniDyskV2Service;
+          if (nativeService) {
+            const cookies = infiniDyskV2ResponseCookies(headers['set-cookie'], nativeService);
+            delete headers['set-cookie'];
+            if (cookies.length) headers['set-cookie'] = cookies;
+            if (String(headers['content-type'] || '').includes('text/html')) {
+              const policy = infiniDyskV2DocumentPolicy(headers);
+              headers = policy.headers;
+              res.dumbInfiniDyskV2Nonce = policy.nonce;
+              proxyRes.headers = headers;
+            }
+          }
+          const responseWorkerContext = res.dumbServiceWorkerContext;
+          if (responseWorkerContext) {
+            // Worker responses bypass document/redirect adaptation. Scope and
+            // cache boundaries also apply to ordinary requests for this URL.
+            const mime = String(headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
+            const javascriptMime = /^(?:application\/(?:x-)?(?:javascript|ecmascript)|text\/(?:(?:x-)?(?:javascript|ecmascript)|javascript1\.[0-5]|jscript|livescript))$/.test(mime);
+            if (proxyRes.statusCode === 200 && javascriptMime) {
+              responseInterceptor(async (buffer, _upstream, _request, response) => {
+                for (const header of ['etag', 'last-modified', 'content-md5', 'digest', 'content-digest', 'repr-digest']) response.removeHeader(header);
+                response.setHeader('Cache-Control', 'no-store');
+                response.setHeader('Referrer-Policy', 'same-origin');
+                response.setHeader('X-Content-Type-Options', 'nosniff');
+                return injectEmbeddedServiceWorkerAdapter(buffer.toString('utf8'), responseWorkerContext.service);
+              })(proxyRes, req, res);
+              return;
+            }
+            res.statusCode = proxyRes.statusCode || 502;
+            for (const [key, value] of Object.entries(headers)) {
+              if (value !== undefined) res.setHeader(key, value);
+            }
+            res.setHeader('Referrer-Policy', 'same-origin');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Cache-Control', 'no-store');
+            const closeUpstream = () => { if (!proxyRes.complete) proxyRes.destroy(); };
+            res.once('close', closeUpstream);
+            proxyRes.once('end', () => res.removeListener('close', closeUpstream));
+            proxyRes.once('error', (error) => res.destroy(error));
+            proxyRes.pipe(res);
+            return;
+          }
           let location = headers.location || headers.Location;
           const requestUrl = req?.url || req?.originalUrl || '';
           const serviceFromUrl = getServiceFromRequestUrl(requestUrl);
@@ -560,7 +724,7 @@ export default defineEventHandler(async (event) => {
 
           if (location) {
             const original = Array.isArray(location) ? location[0] : location;
-            const preserveExternalRedirect = shouldPreserveExternalServiceRedirect({
+            const preserveExternalRedirect = Boolean(nativeService && isInfiniDyskV2ExternalLoginRedirect(original, requestPathname)) || shouldPreserveExternalServiceRedirect({
               location: original,
               serviceName: serviceFromUrl,
               serviceType,
@@ -607,7 +771,9 @@ export default defineEventHandler(async (event) => {
               response.removeHeader('last-modified');
               response.setHeader('Cache-Control', 'no-store');
               response.setHeader('Referrer-Policy', 'same-origin');
-              return injectEmbeddedBrowserAdapter(buffer.toString('utf8'), serviceFromUrl);
+              return nativeService
+                ? injectInfiniDyskV2Document(buffer.toString('utf8'), nativeService, response.dumbInfiniDyskV2Nonce)
+                : injectEmbeddedBrowserAdapter(buffer.toString('utf8'), serviceFromUrl);
             })(proxyRes, req, res);
           } else {
             res.statusCode = proxyRes.statusCode || 502;
@@ -632,6 +798,26 @@ export default defineEventHandler(async (event) => {
         },
       },
     });
+  }
+
+  if (workerContext) {
+    // Explicit script identity stays stable for background updates. Skip the
+    // service-map fetch, all document redirects, SPA patches and shared state.
+    delete event.node.req.headers['x-dumb-ui-service'];
+    // A changed adapter must receive a full source body, including when a
+    // browser retained a validator from an older, unadapted worker response.
+    delete event.node.req.headers['if-none-match'];
+    delete event.node.req.headers['if-modified-since'];
+    stripUiProxyCookies(event.node.req, workerContext.service, getServiceType(workerContext.service));
+    prepareInfiniDyskV2Request(event.node.req);
+    return new Promise((resolve, reject) => {
+      uiServiceProxy(event.node.req, event.node.res, (error) => error ? reject(error) : resolve());
+    });
+  }
+
+  // Load service type mapping only for ordinary application requests.
+  if (!serviceTypeMapLoaded) {
+    await loadServiceTypeMap(apiUrl, event);
   }
 
   let reqUrl = event.node.req.url || '';
@@ -691,7 +877,7 @@ export default defineEventHandler(async (event) => {
     const normalized = decodeURIComponent(rawService).toLowerCase().replace(/\s+/g, '_').replace(/\//g, '_');
     if (normalized !== rawService) {
       const normalizedUrl = `/ui/${normalized}${pathRemainder}`;
-      console.log('[URL Normalization]:', reqUrl, '->', normalizedUrl);
+      console.log('[URL Normalization]:', reqUrl.split('?')[0], '->', normalizedUrl.split('?')[0]);
       reqUrl = normalizedUrl;
       event.node.req.url = normalizedUrl;
     }
@@ -746,12 +932,28 @@ export default defineEventHandler(async (event) => {
       return;
     }
 
+    // Traefik serves the media web index at the service root without changing
+    // the browser URL. Give the document its real directory so relative web
+    // assets resolve there without also moving root API calls into /web/.
+    const uiEntryUrl = new URL(reqUrl, 'http://local');
+    if (WEB_UI_SERVICES.has(urlServiceType) && isNavigation &&
+        ['GET', 'HEAD'].includes(String(event.node.req.method || 'GET').toUpperCase()) &&
+        /^\/ui\/[^/]+\/?$/.test(uiEntryUrl.pathname)) {
+      event.node.res.statusCode = 307;
+      const ownerMarker = explicitContext?.documentContext
+        ? `${uiEntryUrl.search ? '&' : '?'}__dumb_ui=${encodeURIComponent(urlService)}` : '';
+      event.node.res.setHeader('Location', `/ui/${urlService}/web/index.html${uiEntryUrl.search}${ownerMarker}`);
+      event.node.res.setHeader('Cache-Control', 'no-store');
+      event.node.res.end();
+      return;
+    }
+
     setUiCookie(event.node.res, urlService);
     // Also update session cache immediately
     if (sessionId) {
       sessionServiceCache.set(sessionId, urlService);
     }
-    console.log('[UI Request Context] Service:', urlService, 'Session:', sessionId ? 'yes' : 'no', 'URL:', reqUrl);
+    console.log('[UI Request Context] Service:', urlService, 'Session:', sessionId ? 'yes' : 'no', 'URL:', reqUrl.split('?')[0]);
   }
 
   try {
@@ -1023,29 +1225,6 @@ export default defineEventHandler(async (event) => {
       reqUrl = target;
     }
 
-
-    // Handle Emby/Jellyfin paths that need /web/ prefix
-    // Paths like /ui/emby/apploader.js should become /ui/emby/web/apploader.js
-    if (cookieService && cookieServiceType && WEB_UI_SERVICES.has(cookieServiceType)) {
-      const servicePrefix = `/ui/${cookieService}/`;
-      const webPrefix = `${servicePrefix}web/`;
-
-      if (reqUrl.startsWith(servicePrefix) && !reqUrl.startsWith(webPrefix)) {
-        // Extract the path after /ui/{service}/
-        const pathAfterService = reqUrl.slice(servicePrefix.length);
-
-        // Don't add /web/ if the path is already an API path (starts with service name like /emby/ or /jellyfin/)
-        // or if it's already /web or empty
-        if (pathAfterService &&
-            !pathAfterService.startsWith('web') &&
-            !pathAfterService.startsWith(`${cookieServiceType}/`)) {
-          const target = `${servicePrefix}web/${pathAfterService}`;
-          console.log('[Emby/Jellyfin Web Path] Rewriting:', reqUrl, '->', target);
-          event.node.req.url = target;
-          reqUrl = target;
-        }
-      }
-    }
 
     // Handle Emby/Jellyfin WebSocket paths (e.g., /embywebsocket, /jellyfinwebsocket)
     // Only rewrite if it's actually a WebSocket request matching the expected pattern
@@ -1363,7 +1542,36 @@ export default defineEventHandler(async (event) => {
       // We need to wrap the call to ensure cookie is set first
       const serviceFromUrl = getServiceFromRequestUrl(reqUrl);
       const accept = event.node.req.headers.accept || '';
-      console.log('[UI Service Request]:', reqUrl, 'Service:', serviceFromUrl, 'Accept:', accept);
+      console.log('[UI Service Request]:', reqUrl.split('?')[0], 'Service:', serviceFromUrl, 'Accept:', accept);
+
+      if (['infinidysk', 'nzbdav'].includes(getServiceType(serviceFromUrl))) {
+        const { inventory, missingRoutingEndpoint } = await loadInfiniDyskUiRouting(apiUrl, serviceFromUrl);
+        if (!inventory) {
+          event.node.res.statusCode = 503;
+          event.node.res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          event.node.res.setHeader('Cache-Control', 'no-store');
+          event.node.res.end(missingRoutingEndpoint
+            ? 'InfiniDysk UI routing cannot be confirmed. This dashboard requires a compatible DUMB backend with embedded routing support. Update the backend and retry, or use Open in New Tab.'
+            : 'InfiniDysk UI routing cannot be confirmed. Retry after the DUMB API is available.');
+          return;
+        }
+        const native = nativeInfiniDyskUi(inventory, serviceFromUrl);
+        if (native) {
+          if (!native.supported) {
+            event.node.res.statusCode = 503;
+            event.node.res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            event.node.res.setHeader('Cache-Control', 'no-store');
+            event.node.res.end('This InfiniDysk runtime does not have a compatible embedded UI adapter. Use its direct root URL.');
+            return;
+          }
+          event.node.res.dumbInfiniDyskV2Service = native.service;
+          prepareInfiniDyskV2Request(event.node.req, native.service);
+          return new Promise((resolve, reject) => {
+            uiServiceProxy(event.node.req, event.node.res, error => error ? reject(error) : resolve());
+          });
+        }
+      }
+      prepareInfiniDyskV2Request(event.node.req);
 
       // Add X-Forwarded-Ssl header for Tautulli HTTPS detection
       // If request came via HTTPS (has X-Forwarded-Proto: https), add X-Forwarded-Ssl: on
@@ -1394,7 +1602,7 @@ export default defineEventHandler(async (event) => {
             let body = await response.text();
             body += `\n;(function(){\n  if (window.__dumbStatsKickoff) return;\n  window.__dumbStatsKickoff = true;\n  window.addEventListener('load', function(){\n    if (window.neutarrUI && typeof window.neutarrUI.loadMediaStats === 'function') {\n      try { window.neutarrUI.loadMediaStats(); } catch (_) {}\n    }\n  });\n})();\n`;
             event.node.res.statusCode = response.status;
-            response.headers.forEach((value, key) => {
+            Object.entries(embeddedServiceWorkerResponseHeaders(Object.fromEntries(response.headers), event.node.req)).forEach(([key, value]) => {
               const lowerKey = key.toLowerCase();
               if (lowerKey !== 'content-length' &&
                   lowerKey !== 'content-encoding' &&
@@ -1442,7 +1650,7 @@ export default defineEventHandler(async (event) => {
 
               event.node.res.statusCode = response.status;
               event.node.res.setHeader('Location', location);
-              response.headers.forEach((value, key) => {
+              Object.entries(embeddedServiceWorkerResponseHeaders(Object.fromEntries(response.headers), event.node.req)).forEach(([key, value]) => {
                 const lowerKey = key.toLowerCase();
                 // Exclude headers that shouldn't be copied for redirect responses
                 if (lowerKey !== 'location' &&
@@ -1499,7 +1707,7 @@ export default defineEventHandler(async (event) => {
                 const rewritten = rewriteUiLocation(reqUrl, location) || location;
                 event.node.res.statusCode = response.status;
                 event.node.res.setHeader('Location', rewritten);
-                response.headers.forEach((value, key) => {
+                Object.entries(embeddedServiceWorkerResponseHeaders(Object.fromEntries(response.headers), event.node.req)).forEach(([key, value]) => {
                   const lowerKey = key.toLowerCase();
                   if (lowerKey !== 'location' &&
                       lowerKey !== 'content-length' &&
@@ -1538,7 +1746,7 @@ export default defineEventHandler(async (event) => {
               }
 
               event.node.res.statusCode = response.status;
-              response.headers.forEach((value, key) => {
+              Object.entries(embeddedServiceWorkerResponseHeaders(Object.fromEntries(response.headers), event.node.req)).forEach(([key, value]) => {
                 const lowerKey = key.toLowerCase();
                 if (lowerKey !== 'content-length' &&
                     lowerKey !== 'content-encoding' &&
@@ -1619,7 +1827,7 @@ export default defineEventHandler(async (event) => {
                 const rewritten = rewriteUiLocation(reqUrl, location) || location;
                 event.node.res.statusCode = response.status;
                 event.node.res.setHeader('Location', rewritten);
-                response.headers.forEach((value, key) => {
+                Object.entries(embeddedServiceWorkerResponseHeaders(Object.fromEntries(response.headers), event.node.req)).forEach(([key, value]) => {
                   const lowerKey = key.toLowerCase();
                   if (lowerKey !== 'location' &&
                       lowerKey !== 'content-length' &&
@@ -1646,7 +1854,10 @@ export default defineEventHandler(async (event) => {
               const isReactSPA = REACT_SPA_SERVICES.has(serviceFromUrl) ||
                 REACT_SPA_SERVICES.has(serviceType) ||
                 (isStaticPathService(serviceFromUrl) && /infinidysk|nzbdav/i.test(serviceFromUrl));
-              const needsRouterPrefixStrip = isReactSPA || isNextRootPathApp;
+              // Audiobookshelf's Nuxt router must see its compiled native base,
+              // without the outer dashboard service prefix.
+              const needsRouterPrefixStrip = isReactSPA || isNextRootPathApp ||
+                serviceFromUrl === 'audiobookshelf' || serviceType === 'audiobookshelf';
               const routerFixScript = needsRouterPrefixStrip ? `<script>
 (function() {
   var base = "${basePath.replace(/\/$/,'')}";
@@ -1719,7 +1930,7 @@ export default defineEventHandler(async (event) => {
               console.log('[SPA] First 200 chars of modified HTML:', body.substring(0, 200));
 
               event.node.res.statusCode = response.status;
-              response.headers.forEach((value, key) => {
+              Object.entries(embeddedServiceWorkerResponseHeaders(Object.fromEntries(response.headers), event.node.req)).forEach(([key, value]) => {
                 const lowerKey = key.toLowerCase();
                 // Exclude content-length, content-encoding, and transfer-encoding
                 // because we're sending uncompressed modified HTML
@@ -1767,7 +1978,7 @@ export default defineEventHandler(async (event) => {
             });
             if (response.ok) {
               event.node.res.statusCode = response.status;
-              response.headers.forEach((value, key) => {
+              Object.entries(embeddedServiceWorkerResponseHeaders(Object.fromEntries(response.headers), event.node.req)).forEach(([key, value]) => {
                 const lowerKey = key.toLowerCase();
                 if (lowerKey !== 'content-length' &&
                     lowerKey !== 'content-encoding' &&
@@ -1796,6 +2007,9 @@ export default defineEventHandler(async (event) => {
         };
 
         try {
+          // The HTTP proxy mutates req.url while rewriting /ui to the
+          // upstream /service/ui route. Keep the browser namespace for scopes.
+          event.node.res.dumbEmbeddedResponseContext = serviceWorkerRequestContext(event.node.req);
           uiServiceProxy(event.node.req, event.node.res, callback);
         } catch (err) {
           console.error('[Proxy invocation error]:', err);

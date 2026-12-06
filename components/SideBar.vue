@@ -89,7 +89,7 @@ const savedViewsList = computed(() => (Array.isArray(savedViews.value) ? savedVi
 
 const statusForService = (service) => {
   const name = service?.process_name || service?.name
-  return statusStore.statusByName.get(name) || {}
+  return statusStore.statusForService?.(service) ?? statusStore.statusByName.get(name) ?? {}
 }
 
 const isUnhealthyStatus = (snapshot) => (
@@ -403,7 +403,7 @@ watch([
 
 <template>
   <div
-    class="z-10 absolute top-0 bottom-0 left-0 md:relative w-full max-w-[250px] flex-shrink-0 border-r border-slate-800 shadow bg-gray-900 text-white overflow-y-auto pb-20 md:pb-0"
+    class="z-10 absolute top-0 bottom-0 left-0 md:relative w-full max-w-[250px] flex-shrink-0 border-r border-slate-800 shadow bg-gray-900 text-white overflow-y-auto pb-20"
   >
     <div class="flex flex-col gap-4 px-2 py-4">
       <NuxtLink
@@ -539,6 +539,7 @@ watch([
           <NuxtLink
             v-for="service in services"
             :key="service.process_name"
+            :data-service-name="service.process_name"
             :to="{ name: 'services-serviceId', params: { serviceId: service.process_name } }"
             class="block px-2 rounded-lg hover:bg-slate-800"
             :class="[

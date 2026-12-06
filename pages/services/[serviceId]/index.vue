@@ -1,4 +1,6 @@
 <script setup>
+import { openServiceUtility } from '~/helper/serviceUtilityNavigation.js'
+import SetupStatusPanel from '~/components/SetupStatusPanel.vue'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import JsonEditorVue from 'json-editor-vue'
 import 'vanilla-jsoneditor/themes/jse-theme-dark.css'
@@ -23,7 +25,11 @@ import SelectComponent from "~/components/SelectComponent.vue"
 import { serviceTypeLP } from "~/helper/ServiceTypeLP.js"
 import { mergeProfilarrLogEntries } from '~/helper/attachedServiceLogsParser.js'
 import { extractRestartInfo } from "~/helper/restartInfo.js"
-import { configUpdateErrorText, normalizeJsonEditorValue } from '~/helper/configEditor.js'
+import { configFromUpdateResponse, configUpdateErrorText, normalizeJsonEditorValue } from '~/helper/configEditor.js'
+import WhisparrVersionPanel from '~/components/WhisparrVersionPanel.vue'
+import BackupStorageSelector from '~/components/BackupStorageSelector.vue'
+import { backupDestinationFields, backupStorageSupported, symlinkBackupPayload } from '~/helper/backupStorage.js'
+import { selectWhisparrVersion, whisparrProfilesSupported } from '~/helper/whisparrProfiles.js'
 import {
   normalizeServiceHealthStatus,
   serviceHealthBadgeClass,
@@ -73,6 +79,8 @@ import {
   resolveInfiniDyskPostgresRecovery,
 } from '~/helper/postgresMigration.js'
 import { useInfiniDyskMigrationState } from '~/composables/useInfiniDyskMigrationState.js'
+import { useInfiniDyskV2State } from '~/composables/useInfiniDyskV2State.js'
+import { infinidyskRcloneOptimizerAllowed, infinidyskV2ConfigChangeReason, infinidyskV2EmbeddedSupported, infinidyskV2NeedsAttention, infinidyskV2NoticeVisible, infinidyskV2Support } from '~/helper/infinidyskV2.js'
 import axios from 'axios'
 import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
@@ -87,6 +95,7 @@ import { useProcessesStore } from '~/stores/processes.js'
 const processesStore = useProcessesStore()
 const uiStore = useUiStore()
 const { state: infinidyskMigrationState } = useInfiniDyskMigrationState()
+const { state: infinidyskV2State, update: updateInfiniDyskV2State } = useInfiniDyskV2State()
 const projectName = computed(() => processesStore.projectName)
 
 const loading = ref(true)
@@ -319,6 +328,11 @@ const symlinkRepairCopyInsteadOfMove = ref(false)
 const symlinkRepairApplyConfirmed = ref(false)
 const symlinkPanelSection = ref('repair')
 const symlinkManifestPath = ref('/config/symlink-repair/snapshots/latest.json')
+const symlinkBackupStorageCapabilities = ref(null)
+const symlinkBackupDestination = ref('')
+const symlinkManualBackupDestination = ref('')
+const symlinkManualDestinationProcess = ref('')
+const symlinkBackupStorageSupported = computed(() => backupStorageSupported(symlinkBackupStorageCapabilities.value, 'symlink_manifest'))
 const symlinkManifestFiles = ref([])
 const symlinkManifestFilesLoading = ref(false)
 const symlinkManifestFilesError = ref('')
@@ -352,7 +366,7 @@ let symlinkJobCenterTimer = null
 const SYMLINK_JOB_HISTORY_LIMIT = 40
 const SYMLINK_JOB_HISTORY_GLOBAL_KEY = 'dumb:symlink-job-history:global'
 const SYMLINK_JOB_HISTORY_PREFIX = 'dumb:symlink-job-history:'
-const SYMLINK_SERVICE_KEYS = new Set(['decypharr', 'infinidysk', 'nzbdav', 'clidebrid', 'rivenbackend'])
+const SYMLINK_SERVICE_KEYS = new Set(['decypharr', 'infinidysk', 'nzbdav', 'clidebrid', 'clyde', 'rivenbackend'])
 const symlinkLastPayloadByOperation = reactive({
   symlink_repair: null,
   symlink_manifest_backup: null,
@@ -407,9 +421,9 @@ const symlinkPrefixPathOptions = [
 const symlinkRepairPlaybookOptions = [
   { value: PLAYBOOK_DECYPHARR_PRESET, label: 'Decypharr beta consolidated (preset rewrite)' },
   { value: PLAYBOOK_MOVE_INDIVIDUAL_TO_COMBINED, label: 'Move individual root -> combined root' },
-  { value: PLAYBOOK_COPY_CLID_TO_DECYPHARR, label: 'Copy CLI Debrid -> Decypharr tree' },
-  { value: PLAYBOOK_MOVE_CLID_TO_DECYPHARR, label: 'Move CLI Debrid -> Decypharr tree' },
-  { value: PLAYBOOK_RETARGET_CLID_MOUNT_TO_DECYPHARR, label: 'Retarget CLI mount targets -> Decypharr mount' },
+  { value: PLAYBOOK_COPY_CLID_TO_DECYPHARR, label: 'Copy Clyde -> Decypharr tree' },
+  { value: PLAYBOOK_MOVE_CLID_TO_DECYPHARR, label: 'Move Clyde -> Decypharr tree' },
+  { value: PLAYBOOK_RETARGET_CLID_MOUNT_TO_DECYPHARR, label: 'Retarget Clyde mount targets -> Decypharr mount' },
   { value: PLAYBOOK_CUSTOM_ROOT_MIGRATION, label: 'Custom root migration' },
   { value: PLAYBOOK_CUSTOM_PREFIX, label: 'Custom prefix rewrite' },
 ]
@@ -428,6 +442,7 @@ const serviceDocsUrlByKey = {
   dumbfrontend: 'https://dumbarr.com/services/dumb/dumb-frontend/',
   dmbdb: 'https://dumbarr.com/services/dumb/dumb-frontend/',
   clidebrid: 'https://dumbarr.com/services/core/cli-debrid/',
+  clyde: 'https://dumbarr.com/services/core/cli-debrid/',
   decypharr: 'https://dumbarr.com/services/core/decypharr/',
   infinidysk: 'https://dumbarr.com/services/core/infinidysk/',
   nzbdav: 'https://dumbarr.com/services/core/infinidysk/',
@@ -453,6 +468,7 @@ const serviceDocsUrlByKey = {
   maintainerr: 'https://dumbarr.com/services/optional/maintainerr/',
   mediastorm: 'https://dumbarr.com/services/optional/mediastorm/',
   aiostreams: 'https://dumbarr.com/services/optional/aiostreams/',
+  audiobookshelf: 'https://dumbarr.com/services/optional/audiobookshelf/',
   traefikproxyadmin: 'https://dumbarr.com/services/optional/traefik-proxy-admin/',
   authelia: 'https://dumbarr.com/services/optional/authelia/',
   cloudflared: 'https://dumbarr.com/services/optional/cloudflared/',
@@ -861,10 +877,21 @@ const isAioStreamsService = computed(() => currentServiceConfigKey.value === 'ai
 const isAutheliaService = computed(() => currentServiceConfigKey.value === 'authelia')
 const isTpaService = computed(() => isTpaServiceKey(currentServiceConfigKey.value))
 const isNzbDavService = computed(() => ['infinidysk', 'nzbdav'].includes(currentServiceConfigKey.value))
+const isInfiniDyskV2 = computed(() => isNzbDavService.value && String(service.value?.config?.runtime_generation || '1') === '2')
+const infinidyskV2EmbeddedUnavailable = computed(() => isInfiniDyskV2.value
+  && !infinidyskV2EmbeddedSupported(infinidyskV2State.value.capabilities))
+const infinidyskV2Capabilities = computed(() => infinidyskV2Support(infinidyskV2State.value.capabilities || backendCapabilities.value))
 const isNzbDavRcloneService = computed(() => (
   isNzbDavRcloneConfig(currentServiceConfigKey.value, service.value?.config)
 ))
-const showRcloneOptimizer = computed(() => rcloneOptimizerSupported.value && isNzbDavRcloneService.value)
+const infinidyskOptimizerAllowed = computed(() => infinidyskRcloneOptimizerAllowed(
+  infinidyskV2State.value.capabilities || backendCapabilities.value,
+  isNzbDavService.value
+    ? { runtime_generation: String(service.value?.config?.runtime_generation || '1'), current: { mount_backend: service.value?.config?.mount_backend || 'rclone' } }
+    : infinidyskV2State.value.major,
+  isNzbDavService.value || infinidyskV2State.value.majorStatusConfirmed,
+))
+const showRcloneOptimizer = computed(() => rcloneOptimizerSupported.value && isNzbDavRcloneService.value && infinidyskOptimizerAllowed.value)
 const postgresMigrationServiceKeys = computed(() => (
   resolvePostgresMigrationServiceKeys(backendCapabilities.value)
 ))
@@ -1519,7 +1546,7 @@ const currentSymlinkRootDefaults = computed(() => {
   if (key === 'decypharr') return ['/mnt/debrid/decypharr_symlinks']
   if (key === 'infinidysk') return ['/mnt/debrid/infinidysk-symlinks']
   if (key === 'nzbdav') return ['/mnt/debrid/nzbdav-symlinks']
-  if (key === 'clidebrid') return ['/mnt/debrid/clid_symlinks']
+  if (['clidebrid', 'clyde'].includes(key)) return ['/mnt/debrid/clid_symlinks']
   if (key === 'rivenbackend') {
     const configured = String(service.value?.config?.symlink_library_path || '').trim()
     return configured ? [configured] : ['/mnt/debrid/riven_symlinks']
@@ -1589,7 +1616,7 @@ const currentServiceSnapshotSlug = computed(() => {
   if (key === 'decypharr') return 'decypharr'
   if (key === 'infinidysk') return 'infinidysk'
   if (key === 'nzbdav') return 'nzbdav'
-  if (key === 'clidebrid') return 'clid'
+  if (['clidebrid', 'clyde'].includes(key)) return 'clid'
   if (key === 'rivenbackend') return 'riven'
   return 'latest'
 })
@@ -1659,7 +1686,9 @@ const configuredTargetTooltip = computed(() => {
   const targetVersion = configuredTargetDisplay.value
   return `Install ${targetVersion} from the saved ${targetKind} selection and restart this service. The saved configuration remains active.`
 })
-const overrideLatestTooltip = 'Temporarily ignore the saved release, branch, commit, or version selection and install the latest stable release. The saved configuration is restored afterward.'
+const overrideLatestTooltip = computed(() => isInfiniDyskV2.value
+  ? 'Temporarily ignore the saved version selection and install the latest official 2.x release (including beta releases). The saved configuration is restored afterward.'
+  : 'Temporarily ignore the saved release, branch, commit, or version selection and install the latest stable release. The saved configuration is restored afterward.')
 
 const seerrSyncStatusLabel = computed(() => seerrSyncStatus.value?.status || 'unknown')
 const seerrSyncLastPoll = computed(() => {
@@ -1744,7 +1773,7 @@ const uiEmbedSrc = computed(() => {
   // weakening or pretending to bypass the identity provider's frame policy.
   if (normalizedName === 'authelia') return null
   if (['infinidysk', 'nzbdav'].includes(normalizedName)) {
-    return `/ui/${name}/`
+    return `/ui/${encodeURIComponent(normalizeUiServiceCookieValue(match.name))}/`
   }
   if (match.name === 'plex') {
     return `/ui/${name}/web/index.html#!/`
@@ -1821,6 +1850,7 @@ const uiDirectUrl = computed(() => {
     || match?.scheme
     || (window.location.protocol === 'https:' ? 'https' : 'http')
   const base = `${protocol}://${host}${port ? `:${port}` : ''}`
+  if (isInfiniDyskV2.value) return base
   const normalizedName = normalizeName(match?.name || match?.process_name || '')
   if (normalizedName.includes('dumbapi')) {
     return `${base.replace(/\/+$/, '')}/scalar`
@@ -2093,7 +2123,22 @@ const processConfigCurrentDraft = computed(() => {
   }
 })
 
+const whisparrProfilesAvailable = computed(() => (
+  currentServiceConfigKey.value === 'whisparr'
+  && whisparrProfilesSupported(service.value?.config)
+))
+
+const setWhisparrVersion = (version) => {
+  try {
+    const draft = selectWhisparrVersion(normalizeToObject(Config.value), service.value?.config, version)
+    onProcessChange({ json: draft })
+  } catch (error) {
+    toast.error({ title: 'Unable to select Whisparr version', message: error.message })
+  }
+}
+
 const configRiskMatchers = [
+  { pattern: /(^|\.)(whisparr_version|whisparr_profiles)($|\.|\[)/i, reason: 'Whisparr version or saved library changed.' },
   { pattern: /(^|\.)(enabled|disable|disabled)$/i, reason: 'Enable/disable behavior changed.' },
   { pattern: /(^|\.)(command|entrypoint|args?)($|\.|\[)/i, reason: 'Startup command changed.' },
   { pattern: /(^|\.)(env|environment)($|\.|\[)/i, reason: 'Environment variable changed.' },
@@ -2326,6 +2371,11 @@ const getConfig = async (processName) => {
     autoUpdateInterval.value = Number(service.value?.config?.auto_update_interval ?? 24)
     autoUpdateStartTime.value = String(service.value?.config?.auto_update_start_time || '04:00')
     symlinkBackupScheduleEnabled.value = !!service.value?.config?.symlink_backup_enabled
+    symlinkBackupDestination.value = String(service.value?.config?.backup_destination_id || '')
+    if (symlinkManualDestinationProcess.value !== service.value?.process_name) {
+      symlinkManualBackupDestination.value = symlinkBackupDestination.value
+      symlinkManualDestinationProcess.value = service.value?.process_name || ''
+    }
     symlinkBackupInterval.value = Number(service.value?.config?.symlink_backup_interval ?? 168)
     symlinkBackupStartTime.value = String(service.value?.config?.symlink_backup_start_time || '04:00')
     symlinkBackupPathTemplate.value = String(
@@ -2637,11 +2687,12 @@ const saveSymlinkBackupSettings = async () => {
   symlinkManifestError.value = ''
   try {
     const normalizedStartTime = normalizeAutoUpdateStartTime(symlinkBackupStartTime.value)
+    if (symlinkBackupDestination.value && !symlinkBackupStorageSupported.value) throw new Error('Refresh backup storage capabilities before changing this schedule.')
     if (!normalizedStartTime) {
       throw new Error('Symlink backup start time must be in 24-hour HH:MM format.')
     }
     const backupPath = String(symlinkBackupPathTemplate.value || '').trim()
-    if (!backupPath) {
+    if (!backupPath && !(symlinkBackupStorageSupported.value && symlinkBackupDestination.value)) {
       throw new Error('Symlink backup path template is required.')
     }
 
@@ -2664,6 +2715,7 @@ const saveSymlinkBackupSettings = async () => {
       symlink_backup_retention_count: retentionCount,
       symlink_backup_roots: roots || []
     }
+    if (symlinkBackupStorageSupported.value) updates.backup_destination_id = symlinkBackupDestination.value
     await configService.updateConfig(service.value.process_name, updates, true)
     await processService.rescheduleSymlinkBackup(service.value.process_name)
     await getConfig(service.value.process_name)
@@ -3387,6 +3439,10 @@ const updateConfig = async (persist) => {
       catch (e) { validationErrors.value = [{ instancePath: '', message: e.message }]; toast.error({ title: 'Invalid JSON', message: 'Fix JSON before saving.' }); return }
 
       candidate = normalizeReleaseSelection(candidate)
+      if (['infinidysk', 'nzbdav'].includes(service.value?.config_key)) {
+        const reason = infinidyskV2ConfigChangeReason(service.value?.config, candidate)
+        if (reason) { toast.error({ title: 'Guarded migration required', message: reason }); return }
+      }
       const { ok, data, errors } = validateAndCoerce(processSchema.value, candidate)
       if (!ok) { validationErrors.value = errors; toast.error({ title: 'Invalid config', message: 'Fix validation errors before saving.' }); return }
       if (processConfigNeedsRiskAck.value && !processConfigRiskAck.value) {
@@ -3394,7 +3450,15 @@ const updateConfig = async (persist) => {
         return
       }
 
-      await configService.updateConfig(service.value.process_name, data, persist)
+      const response = await configService.updateConfig(service.value.process_name, data, persist)
+      const normalizedConfig = configFromUpdateResponse(response)
+      if (normalizedConfig) {
+        // Use the backend's resolved paths immediately, even if the refresh fails.
+        Config.value = clonePayload(normalizedConfig)
+        service.value = { ...service.value, config: clonePayload(normalizedConfig) }
+        processConfigBaseline.value = clonePayload(normalizedConfig)
+        processConfigRiskAck.value = false
+      }
       await getConfig(service.value.process_name)
       if (runtimeApiLogLevelSupported.value) await refreshRuntimeApiLogLevel()
       toast.success({ title: 'Success!', message: persist ? `${projectName.value} config for ${service.value.process_name} saved successfully` : `${projectName.value} config for ${service.value.process_name} applied to memory successfully` })
@@ -4019,6 +4083,7 @@ const askAiFollowUp = async (question) => {
 const detectSymlinkRepairSupport = async () => {
   try {
     const caps = await getBackendCapabilities()
+    symlinkBackupStorageCapabilities.value = caps
     symlinkRepairSupported.value = !!caps?.symlink_repair
     symlinkRepairAsyncSupported.value = !!caps?.symlink_repair_async
     symlinkManifestBackupSupported.value = !!caps?.symlink_manifest_backup
@@ -4032,6 +4097,7 @@ const detectSymlinkRepairSupport = async () => {
     symlinkManifestFileListSupported.value = !!caps?.symlink_manifest_file_list
   } catch (error) {
     symlinkRepairSupported.value = false
+    symlinkBackupStorageCapabilities.value = null
     symlinkRepairAsyncSupported.value = false
     symlinkManifestBackupSupported.value = false
     symlinkManifestBackupAsyncSupported.value = false
@@ -4143,6 +4209,8 @@ const renderDependencyGraphMermaid = async () => {
         startOnLoad: false,
         securityLevel: 'strict',
         theme: 'dark',
+        layout: 'dagre',
+        look: 'classic',
       })
     }
     const graphId = `dep-graph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -4218,7 +4286,11 @@ const refreshSymlinkManifestFiles = async () => {
   symlinkManifestFilesLoading.value = true
   symlinkManifestFilesError.value = ''
   try {
-    const response = await processService.getSymlinkManifestFiles(symlinkManifestPath.value)
+    const context = symlinkBackupStorageSupported.value ? {
+      process_name: service.value?.process_name || process_name_param.value,
+      ...backupDestinationFields(symlinkBackupStorageCapabilities.value, symlinkManualBackupDestination.value),
+    } : {}
+    const response = await processService.getSymlinkManifestFiles(context.backup_destination_id ? null : symlinkManifestPath.value, context)
     const files = Array.isArray(response?.files) ? response.files : []
     symlinkManifestFiles.value = files
     const currentPath = String(symlinkManifestPath.value || '').trim()
@@ -4242,6 +4314,14 @@ const refreshSymlinkManifestFiles = async () => {
     symlinkManifestFilesLoading.value = false
   }
 }
+
+watch(symlinkManualBackupDestination, () => {
+  if (String(symlinkManifestPath.value).startsWith('dumb-backup://')) symlinkManifestPath.value = ''
+  symlinkManifestRestoreConfirmed.value = false
+  symlinkManifestCompareResult.value = null
+  symlinkManifestFiles.value = []
+  if (symlinkRepairPanelOpen.value && symlinkBackupStorageSupported.value) refreshSymlinkManifestFiles()
+})
 
 const parseSymlinkRoots = (value) => {
   const raw = String(value || '')
@@ -4489,6 +4569,7 @@ const isSymlinkCapableProcess = (processEntry = {}) => {
     || processName.includes('riven')
     || processName.includes('clid')
     || processName.includes('clidebrid')
+    || processName === 'clyde'
 }
 
 const discoverGlobalSymlinkActiveJobs = async () => {
@@ -5072,15 +5153,10 @@ const runSymlinkManifestBackup = async () => {
   symlinkManifestJobProgress.value = null
   symlinkManifestLoading.value = true
   try {
-    const backupPath = String(symlinkManifestPath.value || '').trim()
-    if (!backupPath) throw new Error('Backup manifest path is required.')
-    const payload = {
-      process_name: service.value?.process_name || process_name_param.value,
-      backup_path: backupPath,
-      include_broken: !!symlinkManifestIncludeBroken.value
-    }
     const roots = buildSnapshotRoots()
-    if (roots) payload.roots = roots
+    const payload = symlinkBackupPayload({ capabilities: symlinkBackupStorageCapabilities.value,
+      destination: symlinkManualBackupDestination.value, processName: service.value?.process_name || process_name_param.value,
+      path: symlinkManifestPath.value, includeBroken: !!symlinkManifestIncludeBroken.value, roots })
     symlinkLastPayloadByOperation.symlink_manifest_backup = clonePayload(payload)
     let result = null
     if (symlinkManifestBackupAsyncSupported.value) {
@@ -5110,6 +5186,7 @@ const runSymlinkManifestBackup = async () => {
       })
     }
     symlinkManifestResult.value = result
+    if (typeof result?.backup_manifest === 'string') symlinkManifestPath.value = result.backup_manifest
     await refreshSymlinkManifestFiles()
     await refreshSymlinkBackupManifests()
     toast.success({
@@ -5154,6 +5231,8 @@ const runSymlinkManifestRestore = async (manifestPathOverride = null) => {
       overwrite_existing: !!symlinkManifestRestoreOverwriteExisting.value,
       restore_broken: !!symlinkManifestRestoreBroken.value
     }
+    Object.assign(payload, backupDestinationFields(symlinkBackupStorageCapabilities.value,
+      overridePath ? service.value?.config?.backup_destination_id : symlinkManualBackupDestination.value))
     symlinkLastPayloadByOperation.symlink_manifest_restore = clonePayload(payload)
     let result = null
     if (symlinkManifestRestoreAsyncSupported.value) {
@@ -5215,6 +5294,7 @@ const runSymlinkManifestCompare = async () => {
     if (!manifestPath) throw new Error('Manifest path is required for compare.')
     const result = await processService.getSymlinkManifestCompare({
       manifest_path: manifestPath,
+      ...(symlinkBackupStorageSupported.value ? { process_name: service.value?.process_name || process_name_param.value, ...backupDestinationFields(symlinkBackupStorageCapabilities.value, symlinkManualBackupDestination.value) } : {}),
       overwrite_existing: !!symlinkManifestRestoreOverwriteExisting.value,
       restore_broken: !!symlinkManifestRestoreBroken.value,
       sample_limit: 50,
@@ -5465,6 +5545,14 @@ const executeServiceAction = async (action, protectionOverride) => {
       return
     }
     if (
+      whisparrProfilesAvailable.value
+      && [SERVICE_ACTIONS.START, SERVICE_ACTIONS.RESTART].includes(action)
+      && processConfigDiffCounts.value.total === 0
+    ) {
+      // Setup may initialize a profile and resolve its command after the save.
+      await getConfig(service.value.process_name)
+    }
+    if (
       isMediaStormService.value &&
       mediaStormInitialAdminPasswordSupported.value &&
       [SERVICE_ACTIONS.START, SERVICE_ACTIONS.RESTART].includes(action)
@@ -5692,7 +5780,7 @@ const serviceToolGroups = computed(() => [
             ? infinidyskPostgresMigrationGate.value.reason
             : 'Rehearse or perform a guarded SQLite-to-PostgreSQL migration.'
         ),
-        visible: arrPostgresMigrationSupported.value && isArrPostgresMigrationService.value,
+        visible: arrPostgresMigrationSupported.value && isArrPostgresMigrationService.value && !isInfiniDyskV2.value,
         disabled: postgresMigrationOrderingBlocked.value && !postgresMigrationRecovery.value,
         status: hasActivePostgresMigration.value
           ? 'Running'
@@ -5702,6 +5790,24 @@ const serviceToolGroups = computed(() => [
                   ? (infinidyskPostgresMigrationGate.value.state === 'checking' ? 'Checking' : 'Namespace first')
                   : '')),
         onSelect: () => { arrPostgresMigrationPanelOpen.value = true },
+      },
+      {
+        id: 'infinidysk-v2-migration',
+        icon: 'upgrade',
+        label: 'InfiniDysk 2 migration',
+        description: 'Review a fresh installation, guarded major upgrade, or retained recovery state.',
+        visible: isNzbDavService.value && (infinidyskV2Capabilities.value.migration || Boolean(infinidyskV2State.value.majorJob)),
+        status: infinidyskV2NeedsAttention(infinidyskV2State.value.majorJob) ? 'Review progress / recovery' : '',
+        onSelect: () => updateInfiniDyskV2State({ majorOpen: true, postgresOpen: false }),
+      },
+      {
+        id: 'infinidysk-v2-postgres',
+        icon: 'database',
+        label: 'InfiniDysk 2 database conversion',
+        description: 'Use the native copy, sync and guarded PostgreSQL cutover workflow.',
+        visible: isNzbDavService.value && ((isInfiniDyskV2.value && infinidyskV2Capabilities.value.postgres) || Boolean(infinidyskV2State.value.postgresJob)),
+        status: infinidyskV2State.value.postgresJob?.cleanup_required ? 'Cleanup review' : (infinidyskV2NeedsAttention(infinidyskV2State.value.postgresJob) ? 'Review progress / recovery' : ''),
+        onSelect: () => updateInfiniDyskV2State({ postgresOpen: true, majorOpen: false }),
       },
       {
         id: 'database-health',
@@ -5792,8 +5898,31 @@ const serviceToolGroups = computed(() => [
   },
 ])
 
+const utilityNavigationNotice = ref('')
+let openedUtilityQuery = ''
+watch(
+  () => [route.query.utility, route.params.serviceId, currentServiceName.value, loading.value,
+    serviceToolGroups.value, showRcloneOptimizer.value],
+  ([utility, processName, currentName, isLoading]) => {
+    if (isLoading || !processName || processName !== currentName) return
+    const key = `${processName}:${typeof utility === 'string' ? utility : ''}`
+    if (key === openedUtilityQuery) return
+    const groups = [...serviceToolGroups.value, { items: [{ id: 'rclone-optimizer', visible: showRcloneOptimizer.value, onSelect: openRcloneOptimizer }] }]
+    const result = openServiceUtility(utility, groups, () => {
+      // Several original dialogs live inside the configuration tab. Revealing
+      // them must not depend on the user's preferred landing tab.
+      if (utility !== 'rclone-optimizer') setSelectedTab(0)
+    })
+    utilityNavigationNotice.value = result.message || ''
+    if (result.status === 'opened') openedUtilityQuery = key
+    else if (result.status === 'unknown') openedUtilityQuery = ''
+  },
+  { immediate: true },
+)
+
 const serviceToolsNeedAttention = computed(() => (
   updateOperationBusy.value || hasActivePostgresMigration.value || Boolean(postgresMigrationRecovery.value)
+  || (isNzbDavService.value && (infinidyskV2NeedsAttention(infinidyskV2State.value.majorJob) || infinidyskV2NoticeVisible(infinidyskV2State.value.postgresJob)))
 ))
 
 // --- Logs auto-refresh state ---
@@ -6302,6 +6431,8 @@ onMounted(async () => {
     </div>
 
     <div v-else class="h-full flex flex-col">
+      <SetupStatusPanel :service-key="currentServiceConfigKey" :process-name="currentServiceName" />
+      <p v-if="utilityNavigationNotice" role="status" class="mx-4 my-2 rounded border border-amber-500/40 p-3 text-sm" data-testid="service-utility-notice">{{ utilityNavigationNotice }}</p>
       <ArrPostgresMigrationPanel
         :open="arrPostgresMigrationPanelOpen"
         :process-name="currentServiceName"
@@ -6408,7 +6539,7 @@ onMounted(async () => {
         </div>
       </div>
       <RcloneOptimizerJobBanner
-        v-else-if="rcloneOptimizerSupported && isNzbDavService"
+        v-else-if="rcloneOptimizerSupported && isNzbDavService && infinidyskOptimizerAllowed"
         source-page
       />
 
@@ -6630,6 +6761,13 @@ onMounted(async () => {
 
           <!-- PROCESS CONFIG TAB (uses processSchema) -->
           <div v-if="selectedTab === 0" class="grow flex flex-col overflow-y-auto gap-3 px-4">
+            <WhisparrVersionPanel
+              v-if="whisparrProfilesAvailable"
+              :config="processConfigCurrentDraft"
+              :saved-config="service?.config"
+              :disabled="isProcessing"
+              @select-version="setWhisparrVersion"
+            />
             <div
               v-if="showRuntimeApiLogLevel"
               class="rounded-lg border border-sky-500/35 bg-sky-950/20 p-4 text-sm text-slate-200"
@@ -7521,7 +7659,7 @@ onMounted(async () => {
                         </a>
                       </div>
                       <div title="Repair, snapshot, and schedule symlink operations.">Manage repair, snapshot backup/restore, and backup scheduling for service symlink roots.</div>
-                      <div title="Used when roots override is empty." class="text-slate-400">Defaults include Decypharr, InfiniDysk, CLI Debrid, and Riven roots.</div>
+                      <div title="Used when roots override is empty." class="text-slate-400">Defaults include Decypharr, InfiniDysk, Clyde (formerly CLI Debrid), and Riven roots.</div>
                     </div>
                 </div>
                 <div
@@ -7924,6 +8062,8 @@ onMounted(async () => {
                   <div class="grid gap-3 lg:grid-cols-2">
                     <div class="rounded border border-slate-700/60 bg-slate-900/25 p-2 space-y-2">
                       <div class="font-semibold text-slate-200">Backup Snapshot</div>
+                      <BackupStorageSelector v-model="symlinkManualBackupDestination" :capabilities="symlinkBackupStorageCapabilities" :disabled="symlinkManifestLoading" />
+                      <p v-if="symlinkBackupStorageSupported && symlinkManualBackupDestination" class="text-slate-300">New backups use the selected destination. Choose a stored backup from the list for compare or restore.</p>
                       <label v-if="symlinkManifestBackupSupported" class="flex flex-col gap-1">
                         <span>Snapshot roots</span>
                         <select
@@ -8124,10 +8264,12 @@ onMounted(async () => {
                       <Input v-model="symlinkBackupRetentionCount" type="number" min="0" placeholder="0" class="w-24" />
                     </label>
                   </div>
+                  <BackupStorageSelector v-model="symlinkBackupDestination" :capabilities="symlinkBackupStorageCapabilities" :disabled="symlinkBackupSaving" />
                   <label class="flex flex-col gap-1">
-                    <span>Scheduled backup path template</span>
+                    <span>Scheduled backup path template{{ symlinkBackupStorageSupported && symlinkBackupDestination ? ' (retained, inactive for selected destination)' : '' }}</span>
                     <Input
                       v-model="symlinkBackupPathTemplate"
+                      :disabled="symlinkBackupStorageSupported && !!symlinkBackupDestination"
                       placeholder="/config/symlink-repair/snapshots/{process_slug}-{timestamp}.json"
                       title="Supports tokens: {timestamp}, {date}, {time}, {process_name}, {process_slug}."
                     />
@@ -8442,7 +8584,7 @@ onMounted(async () => {
                   <span>{{ uiOpenLabel }}</span>
                 </a>
                 <button
-                  v-if="uiEmbedSrc"
+                  v-if="uiEmbedSrc && !infinidyskV2EmbeddedUnavailable"
                   class="button-small border border-slate-50/20 hover:apply !py-1.5 !px-2 !gap-1"
                   @click="uiEmbedExpanded = !uiEmbedExpanded"
                 >
@@ -8455,6 +8597,9 @@ onMounted(async () => {
             </div>
             <div v-if="uiPathOptions.length" class="px-4 pb-2">
               <SelectComponent v-model="uiPathSelection" :items="uiPathOptions" class="min-w-[180px]" />
+            </div>
+            <div v-if="infinidyskV2EmbeddedUnavailable" class="mx-4 mb-4 rounded border border-amber-500/40 bg-amber-950/20 p-4 text-sm text-amber-100">
+              InfiniDysk 2 requires its own root URL. Open the direct local address or configured public portal above; embedded subpath login and playback are unavailable until this backend advertises a validated adapter. Keep existing stream URL origins and signed paths reachable.
             </div>
             <div
               v-if="isAutheliaService"
@@ -8506,7 +8651,7 @@ onMounted(async () => {
               because Authelia does not allow its sign-in page to run inside an iframe.
             </div>
             <div
-              v-if="!isAutheliaService && !uiEmbedExpanded"
+              v-if="!isAutheliaService && !infinidyskV2EmbeddedUnavailable && !uiEmbedExpanded"
               class="grow px-4 pb-4 relative pointer-events-auto"
             >
               <iframe
@@ -8522,7 +8667,7 @@ onMounted(async () => {
             </div>
             <Teleport to="body">
               <div
-                v-if="uiEmbedExpanded"
+                v-if="uiEmbedExpanded && !infinidyskV2EmbeddedUnavailable"
                 class="fixed inset-0 z-[9999] flex flex-col bg-slate-950 p-4 pointer-events-auto"
               >
                 <div class="flex items-center justify-between mb-3 shrink-0">
